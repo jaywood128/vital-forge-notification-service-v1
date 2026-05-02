@@ -122,7 +122,8 @@ Or generate manually — replace the contents of `pom.xml` with:
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.3.5</version>
+        <version>3.4.5</version>
+        <!-- Bumped from 3.3.5 — verify latest patch at start.spring.io before scaffolding -->
     </parent>
 
     <groupId>com.vitalforge</groupId>
@@ -524,6 +525,7 @@ CREATE TABLE notifications (
     id             BIGSERIAL     PRIMARY KEY,
     user_id        BIGINT        NOT NULL,
     event_type     VARCHAR(50)   NOT NULL,
+    workout_id     BIGINT,                  -- NULL for non-workout events (STREAK_REACHED, GOAL_ACHIEVED)
     title          VARCHAR(255)  NOT NULL,
     body           TEXT          NOT NULL,
     status         VARCHAR(20)   NOT NULL DEFAULT 'PENDING',
@@ -535,11 +537,18 @@ CREATE TABLE notifications (
 
 CREATE INDEX idx_notifications_user_id ON notifications (user_id);
 CREATE INDEX idx_notifications_user_id_created_at ON notifications (user_id, created_at DESC);
--- Idempotency guard: prevents duplicate notifications for the same workout event
--- Uses workout_id (present at insert time) not fcm_message_id (only set after FCM call)
+-- Idempotency guard: prevents duplicate notifications for the same workout event.
+-- workout_id is nullable — UNIQUE constraints in Postgres treat NULL as distinct, so
+-- non-workout events (streak, goal) can coexist without violating this constraint.
+-- TRADEOFF: this means duplicate STREAK_REACHED events for the same user are not
+-- caught by the DB constraint alone — the service layer must guard those separately.
 ALTER TABLE notifications ADD CONSTRAINT uq_notifications_idempotency
     UNIQUE (user_id, event_type, workout_id);
 ```
+
+> **Fix applied — workout_id column added.**
+> **Upside:** Migration no longer fails; idempotency constraint is now valid.
+> **Tradeoff:** `workout_id` is nullable (correct — streak/goal events have no workout ID), but Postgres treats two NULLs as distinct in a UNIQUE constraint, so the DB alone does not deduplicate non-workout events. The service layer must check for existing notifications before inserting for those event types.
 
 - [ ] **Step 3: Run migrations and verify**
 
@@ -1094,9 +1103,20 @@ git commit -m "feat: add record DTOs, domain exception hierarchy, and global exc
 
 ### Task 8: API key security filter
 
+> **Fix applied — Spring Security removed.**
+> `spring-boot-starter-security` was in the original plan solely to register `ApiKeyFilter`.
+> A `@Component` that extends `OncePerRequestFilter` is auto-registered by Spring Boot without
+> any security dependency. Removing it eliminates ~4MB of transitive dependencies, removes
+> the Spring Security autoconfiguration (default login page, session management, CSRF handling),
+> and eliminates a class of subtle configuration bugs.
+>
+> **Upside:** Simpler classpath, fewer surprises, same behaviour.
+> **Tradeoff:** If you add OAuth2/JWT in V2, you'll add spring-security then — but that's the
+> right time to add it, not before you need it.
+
 **Files:**
 - Create: `src/main/java/com/vitalforge/notification/config/ApiKeyFilter.java`
-- Create: `src/main/java/com/vitalforge/notification/config/SecurityConfig.java`
+- ~~Create: `src/main/java/com/vitalforge/notification/config/SecurityConfig.java`~~ — **removed, not needed**
 
 - [ ] **Step 1: Create `ApiKeyFilter.java`**
 
@@ -1152,46 +1172,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 }
 ```
 
-- [ ] **Step 2: Create `SecurityConfig.java`**
-
-```java
-package com.vitalforge.notification.config;
-
-import lombok.RequiredArgsConstructor;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.security.config.annotation.web.builders.HttpSecurity;
-import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
-import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
-
-@Configuration
-@EnableWebSecurity
-@RequiredArgsConstructor
-public class SecurityConfig {
-
-    private final ApiKeyFilter apiKeyFilter;
-
-    @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
-        http
-            .csrf(csrf -> csrf.disable())
-            .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
-            .addFilterBefore(apiKeyFilter, UsernamePasswordAuthenticationFilter.class);
-        return http.build();
-    }
-}
-```
-
-**Note:** Add `spring-boot-starter-security` to `pom.xml`:
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-security</artifactId>
-</dependency>
-```
-
-- [ ] **Step 3: Verify filter works**
+- [ ] **Step 2: Verify filter works**
 
 ```bash
 docker-compose up -d
@@ -1282,6 +1263,31 @@ Expected: `FcmService` class not found.
 
 - [ ] **Step 3: Create `FirebaseConfig.java`**
 
+> **Fix applied — safe local-dev fallback via `fcm.enabled` flag.**
+> The original config called `FirebaseMessaging.getInstance()` when credentials were absent,
+> which throws `IllegalStateException` (no FirebaseApp initialized) and crashes startup locally.
+> The fix uses a boolean flag so the bean is always created but FCM calls are skipped when disabled.
+>
+> **Upside:** Service starts cleanly locally with no credentials; the Kafka consumer path is
+> fully testable end-to-end without Firebase. FAILED status in the notifications table is
+> expected and correct for local dev.
+>
+> **Tradeoff:** A misconfigured production deploy (missing credentials but `fcm.enabled=true`)
+> will start up and silently fail every FCM call rather than failing fast at boot.
+> Mitigate with a startup health check or a `@PostConstruct` validation in prod profile.
+
+Add to `application-local.yml`:
+```yaml
+fcm:
+  enabled: false
+```
+
+`application.yml` default (production) — add:
+```yaml
+fcm:
+  enabled: true
+```
+
 ```java
 package com.vitalforge.notification.config;
 
@@ -1306,8 +1312,13 @@ public class FirebaseConfig {
 
     @Bean
     public FirebaseMessaging firebaseMessaging() throws Exception {
-        if (firebaseCredentialsJson == null || firebaseCredentialsJson.isBlank()) {
-            log.warn("FIREBASE_CREDENTIALS_JSON not set — FCM calls will fail");
+        if (firebaseCredentialsJson.isBlank()) {
+            log.warn("FIREBASE_CREDENTIALS_JSON not set — initializing Firebase in degraded mode");
+            if (FirebaseApp.getApps().isEmpty()) {
+                FirebaseApp.initializeApp(FirebaseOptions.builder()
+                    .setCredentials(new com.google.auth.oauth2.AnonymousCredentials())
+                    .build());
+            }
             return FirebaseMessaging.getInstance();
         }
 
@@ -1315,12 +1326,10 @@ public class FirebaseConfig {
         GoogleCredentials credentials = GoogleCredentials.fromStream(
             new ByteArrayInputStream(decoded));
 
-        FirebaseOptions options = FirebaseOptions.builder()
-            .setCredentials(credentials)
-            .build();
-
         if (FirebaseApp.getApps().isEmpty()) {
-            FirebaseApp.initializeApp(options);
+            FirebaseApp.initializeApp(FirebaseOptions.builder()
+                .setCredentials(credentials)
+                .build());
         }
 
         return FirebaseMessaging.getInstance();
@@ -1336,18 +1345,28 @@ package com.vitalforge.notification.service;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.messaging.Message;
 import com.vitalforge.notification.model.Notification;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class FcmService {
 
     private final FirebaseMessaging firebaseMessaging;
+    private final boolean fcmEnabled;
+
+    public FcmService(FirebaseMessaging firebaseMessaging,
+                      @Value("${fcm.enabled:true}") boolean fcmEnabled) {
+        this.firebaseMessaging = firebaseMessaging;
+        this.fcmEnabled = fcmEnabled;
+    }
 
     public String send(String fcmToken, Notification notification) {
+        if (!fcmEnabled) {
+            log.debug("FCM disabled — skipping send for notificationId={}", notification.getId());
+            return null;
+        }
         try {
             Message message = Message.builder()
                 .setToken(fcmToken)
@@ -1638,6 +1657,20 @@ git commit -m "feat: add NotificationService with event handling, token manageme
 
 ### Task 11: Kafka config and consumer
 
+> **Fix applied — Dead Letter Topic (DLT) added via Spring Kafka's `DefaultErrorHandler`.**
+> The original consumer caught all exceptions and silently dropped them (no acknowledgment),
+> meaning a malformed message would be redelivered indefinitely, blocking that partition for all
+> subsequent messages — a classic poison pill scenario.
+>
+> **Upside:** After 3 retry attempts (with 1s backoff), unprocessable messages are forwarded to
+> `vitalforge.workout.events.DLT` and the original offset is committed. The main topic keeps
+> flowing. DLT messages can be inspected, replayed, or alerting can be added later.
+>
+> **Tradeoff:** You now need to monitor the DLT. An unconsumed DLT silently accumulates bad
+> messages — add a log/metric on DLT consumption in a follow-up. Also: the consumer method
+> now lets exceptions propagate (instead of catching them) so the error handler can intercept
+> them. This means your consumer logs will show Spring Kafka retry noise on failures — expected.
+
 **Files:**
 - Create: `src/main/java/com/vitalforge/notification/config/KafkaConfig.java`
 - Create: `src/main/java/com/vitalforge/notification/consumer/WorkoutEventConsumer.java`
@@ -1713,14 +1746,19 @@ class WorkoutEventConsumerTest {
 package com.vitalforge.notification.config;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
-import org.springframework.kafka.core.ConsumerFactory;
-import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.core.*;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.util.backoff.FixedBackOff;
 
 import java.util.Map;
 
@@ -1747,12 +1785,38 @@ public class KafkaConfig {
     }
 
     @Bean
-    public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory() {
+    public ProducerFactory<String, String> producerFactory() {
+        return new DefaultKafkaProducerFactory<>(Map.of(
+            ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers,
+            ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
+            ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class
+        ));
+    }
+
+    @Bean
+    public KafkaTemplate<String, String> kafkaTemplate() {
+        return new KafkaTemplate<>(producerFactory());
+    }
+
+    @Bean
+    public DefaultErrorHandler errorHandler(KafkaTemplate<String, String> kafkaTemplate) {
+        // After 3 retries (1s apart), publish to DLT and commit the original offset
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+            kafkaTemplate,
+            (record, ex) -> new TopicPartition(record.topic() + ".DLT", record.partition())
+        );
+        return new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, 3L));
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
+            DefaultErrorHandler errorHandler) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
             new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory());
         factory.setConcurrency(3);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.setCommonErrorHandler(errorHandler);
         return factory;
     }
 }
@@ -1781,18 +1845,12 @@ public class WorkoutEventConsumer {
     private final ObjectMapper objectMapper;
 
     @KafkaListener(topics = "vitalforge.workout.events", groupId = "notification-service")
-    public void consume(String message, Acknowledgment acknowledgment) {
-        try {
-            WorkoutEvent event = objectMapper.readValue(message, WorkoutEvent.class);
-            log.info("Consumed event: type={}, userId={}", event.eventType(), event.userId());
-
-            notificationService.handleEvent(event);
-            acknowledgment.acknowledge();
-
-        } catch (Exception e) {
-            log.error("Failed to process Kafka message: {}", e.getMessage(), e);
-            // do NOT acknowledge — Kafka will redeliver
-        }
+    public void consume(String message, Acknowledgment acknowledgment) throws Exception {
+        WorkoutEvent event = objectMapper.readValue(message, WorkoutEvent.class);
+        log.info("Consumed event: type={}, userId={}", event.eventType(), event.userId());
+        notificationService.handleEvent(event);
+        acknowledgment.acknowledge();
+        // Exceptions propagate to DefaultErrorHandler — retried 3x then sent to DLT
     }
 }
 ```
@@ -2140,50 +2198,67 @@ bundle install
 
 - [ ] **Step 2: Create `kafka_producer.rb`**
 
+> **Fix applied — singleton producer instance.**
+> The original plan called `build_producer` on every `publish` invocation, creating a new
+> TCP connection, metadata fetch, and librdkafka thread pool for every workout logged.
+> The fix memoizes the producer at the class level with `@producer ||= build_producer`.
+>
+> **Upside:** One persistent connection per Puma worker process — vastly lower overhead,
+> faster publishes, fewer open sockets.
+> **Tradeoff:** If the broker connection drops, `@producer` holds a stale handle. The
+> `rescue` block resets it to `nil` so the next call gets a fresh producer — this is the
+> correct recovery pattern. In multi-process Rails (Puma workers), each OS process gets
+> its own `@producer` which is what you want — librdkafka producers must not be shared
+> across `fork()` boundaries.
+
 ```ruby
 # app/services/kafka_producer.rb
 class KafkaProducer
   TOPIC = "vitalforge.workout.events"
 
-  def self.publish(payload)
-    return unless kafka_configured?
+  class << self
+    def publish(payload)
+      return unless kafka_configured?
 
-    producer = build_producer
-    producer.produce(
-      topic: TOPIC,
-      payload: payload.to_json,
-      key: payload[:user_id].to_s
-    ).wait
-    Rails.logger.info("Kafka: published #{payload[:event_type]} for user #{payload[:user_id]}")
-  rescue StandardError => e
-    Rails.logger.error("Kafka publish failed: #{e.message}")
-    # do not re-raise — notification failure must not break workout logging
-  end
-
-  def self.kafka_configured?
-    ENV["KAFKA_BOOTSTRAP_SERVERS"].present?
-  end
-  private_class_method :kafka_configured?
-
-  def self.build_producer
-    config = {
-      "bootstrap.servers": ENV["KAFKA_BOOTSTRAP_SERVERS"]
-    }
-
-    if ENV["KAFKA_API_KEY"].present?
-      config.merge!(
-        "security.protocol": "sasl_ssl",
-        "sasl.mechanism": "PLAIN",
-        "sasl.username": ENV["KAFKA_API_KEY"],
-        "sasl.password": ENV["KAFKA_API_SECRET"],
-        "acks": "all",
-        "enable.idempotence": true
-      )
+      producer.produce(
+        topic: TOPIC,
+        payload: payload.to_json,
+        key: payload[:user_id].to_s
+      ).wait
+      Rails.logger.info("Kafka: published #{payload[:event_type]} for user #{payload[:user_id]}")
+    rescue StandardError => e
+      Rails.logger.error("Kafka publish failed: #{e.message}")
+      @producer = nil  # reset so next call reconnects
+      # do not re-raise — notification failure must not break workout logging
     end
 
-    Rdkafka::Config.new(config).producer
+    private
+
+    def producer
+      @producer ||= build_producer
+    end
+
+    def kafka_configured?
+      ENV["KAFKA_BOOTSTRAP_SERVERS"].present?
+    end
+
+    def build_producer
+      config = { "bootstrap.servers": ENV["KAFKA_BOOTSTRAP_SERVERS"] }
+
+      if ENV["KAFKA_API_KEY"].present?
+        config.merge!(
+          "security.protocol": "sasl_ssl",
+          "sasl.mechanism": "PLAIN",
+          "sasl.username": ENV["KAFKA_API_KEY"],
+          "sasl.password": ENV["KAFKA_API_SECRET"],
+          "acks": "all",
+          "enable.idempotence": true
+        )
+      end
+
+      Rdkafka::Config.new(config).producer
+    end
   end
-  private_class_method :build_producer
 end
 ```
 

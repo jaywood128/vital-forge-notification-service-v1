@@ -1,0 +1,14 @@
+spring:
+  jpa:
+    show-sql: false
+  flyway:
+    enabled: true
+  kafka:
+    properties:
+      security.protocol: PLAINTEXT
+
+fcm:
+  enabled: false
+
+app:
+  api-key: test-api-key

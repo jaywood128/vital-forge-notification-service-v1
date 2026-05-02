@@ -1,0 +1,14 @@
+target/
+*.class
+*.jar
+.env
+!.env.example
+firebase-service-account.json
+*.tfvars
+.terraform/
+.DS_Store
+*.iml
+.idea/
+logs/
+*.log
+*.log.*
