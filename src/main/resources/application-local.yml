@@ -1,0 +1,17 @@
+spring:
+  jpa:
+    show-sql: true
+  kafka:
+    bootstrap-servers: localhost:9092
+    properties:
+      security.protocol: PLAINTEXT
+      sasl.mechanism: ""
+      sasl.jaas.config: ""
+
+fcm:
+  enabled: false
+
+logging:
+  level:
+    com.vitalforge: DEBUG
+    org.springframework.kafka: INFO
