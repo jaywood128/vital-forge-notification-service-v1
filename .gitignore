@@ -1,7 +1,8 @@
 target/
 *.class
 *.jar
-.env*
+.env
+!.env.example
 firebase-service-account.json
 *.tfvars
 .terraform/
